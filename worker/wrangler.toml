@@ -1,0 +1,10 @@
+name = "corvbo-bypass"
+main = "src/index.ts"
+compatibility_date = "2024-11-01"
+
+# Optional secrets (wrangler secret put API_KEY / BROWSER_RESOLVER_URL):
+# API_KEY              — require Authorization: Bearer <key>
+# BROWSER_RESOLVER_URL — external headed resolver for Turnstile / WS finish
+
+[vars]
+CORS_ORIGINS = "*"
