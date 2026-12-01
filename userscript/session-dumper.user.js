@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         oll.fx session dumper
 // @namespace    oll.fx
-// @version      0.6.2
-// @description  Live-session API dump (fetch/XHR/WS) + FingerprintJS surface + heartbeat. Ships to corvbo Worker.
+// @version      0.7.0
+// @description  Session API dump grouped by URL + same-origin auto-crawl. Ship to corvbo Worker.
 // @author       oll.fx
 // @match        *://*/*
 // @run-at       document-start
@@ -12,24 +12,31 @@
 (function () {
   'use strict';
 
-  var API = (function () {
-    try {
-      return localStorage.getItem('oll_session_api') || 'https://corvbo.uzi-6eb.workers.dev/api/session';
-    } catch (_) {
-      return 'https://corvbo.uzi-6eb.workers.dev/api/session';
-    }
-  })();
+  var API_BASE = 'https://corvbo.uzi-6eb.workers.dev';
+  try {
+    var custom = localStorage.getItem('oll_session_api');
+    if (custom) API_BASE = custom.replace(/\/api\/session\/?$/, '').replace(/\/$/, '');
+  } catch (_) {}
 
-  var CFG = { api: API, maxBody: 120000, maxEntries: 250, autoShipEvery: 0, captureWs: true, heartbeatMs: 25000 };
+  var CFG = {
+    maxBody: 80000,
+    maxEntries: 300,
+    maxCrawl: 40,
+    crawlDelayMs: 350,
+    includeHtml: false,
+    heartbeatMs: 30000
+  };
 
   var NativeFetch = window.fetch;
   var NativeXHR = window.XMLHttpRequest;
   var NativeWS = window.WebSocket;
   var started = Date.now();
-  var entries = [];
-  var seq = 0;
+  var byUrl = Object.create(null);
+  var crawlQueue = [];
+  var crawled = Object.create(null);
+  var crawling = false;
   var shipping = false;
-  var fpReady = null;
+  var seq = 0;
 
   function now() { return Date.now() - started; }
   function clip(s, n) {
@@ -37,127 +44,112 @@
     s = String(s);
     return s.length <= n ? s : s.slice(0, n) + '\u2026[+' + (s.length - n) + ']';
   }
-  function pushEntry(e) {
-    e.id = ++seq;
-    e.t = now();
-    entries.push(e);
-    if (entries.length > CFG.maxEntries) entries.shift();
-    updateBadge();
-    if (CFG.autoShipEvery > 0 && entries.length % CFG.autoShipEvery === 0) ship(false);
+  function sameOrigin(url) {
+    try { return new URL(url, location.href).origin === location.origin; } catch (_) { return false; }
+  }
+  function normalizeKey(method, url) {
+    try {
+      var u = new URL(url, location.href);
+      u.hash = '';
+      return (method || 'GET').toUpperCase() + ' ' + u.href;
+    } catch (_) {
+      return (method || 'GET') + ' ' + url;
+    }
   }
 
-  function loadFingerprintJS() {
-    if (fpReady) return fpReady;
-    fpReady = new Promise(function (resolve) {
-      function done(agent) { resolve(agent || null); }
-      if (window.FingerprintJS) {
-        window.FingerprintJS.load().then(done).catch(function () { done(null); });
-        return;
-      }
-      var s = document.createElement('script');
-      s.src = 'https://cdn.jsdelivr.net/npm/@fingerprintjs/fingerprintjs@4/dist/fp.min.js';
-      s.async = true;
-      s.onload = function () {
-        if (window.FingerprintJS) window.FingerprintJS.load().then(done).catch(function () { done(null); });
-        else done(null);
+  function record(entry) {
+    entry.id = ++seq;
+    entry.t = now();
+    var method = entry.method || 'GET';
+    var url = entry.url || '';
+    var key = normalizeKey(method, url);
+    if (!byUrl[key]) {
+      byUrl[key] = {
+        method: method,
+        url: (function () { try { return new URL(url, location.href).href; } catch (_) { return url; } })(),
+        hits: 0,
+        statuses: [],
+        lastStatus: null,
+        lastBody: null,
+        lastReqBody: null,
+        lastHeaders: null,
+        samples: []
       };
-      s.onerror = function () { done(null); };
-      (document.head || document.documentElement).appendChild(s);
+    }
+    var slot = byUrl[key];
+    slot.hits += 1;
+    if (entry.status != null) {
+      slot.lastStatus = entry.status;
+      slot.statuses.push(entry.status);
+      if (slot.statuses.length > 20) slot.statuses.shift();
+    }
+    if (entry.resBody != null) slot.lastBody = entry.resBody;
+    if (entry.reqBody != null) slot.lastReqBody = entry.reqBody;
+    if (entry.resHeaders != null) slot.lastHeaders = entry.resHeaders;
+    slot.samples.push({
+      id: entry.id, t: entry.t, type: entry.type, status: entry.status, ms: entry.ms,
+      body: entry.resBody != null ? clip(entry.resBody, 4000) : null
     });
-    return fpReady;
+    if (slot.samples.length > 8) slot.samples.shift();
+    if (entry.resBody && typeof entry.resBody === 'string') discoverFromText(entry.resBody);
+    updateBadge();
   }
 
-  function collectLocalFingerprint() {
-    var nav = window.navigator || {};
-    var scr = window.screen || {};
-    var fp = {
-      ua: nav.userAgent,
-      language: nav.language,
-      languages: nav.languages ? Array.from(nav.languages) : [],
-      platform: nav.platform,
-      hardwareConcurrency: nav.hardwareConcurrency,
-      deviceMemory: nav.deviceMemory,
-      maxTouchPoints: nav.maxTouchPoints,
-      cookieEnabled: nav.cookieEnabled,
-      doNotTrack: nav.doNotTrack,
-      webdriver: nav.webdriver,
-      vendor: nav.vendor,
-      screen: { w: scr.width, h: scr.height, aw: scr.availWidth, ah: scr.availHeight, cd: scr.colorDepth, pr: window.devicePixelRatio },
-      timezone: (function () { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) { return null; } })(),
-      tzOffset: new Date().getTimezoneOffset()
-    };
+  function discoverFromText(text) {
+    if (!text || text.length > 500000) return;
+    var re = /["'`](\/(?:api|v\d|graphql|rest|auth|user|session|data)[^"'`\s]*)["'`]/gi;
+    var m;
+    while ((m = re.exec(text))) enqueueCrawl(m[1]);
+    var abs = /https?:\/\/[^"'`\s]+/gi;
+    while ((m = abs.exec(text))) { if (sameOrigin(m[0])) enqueueCrawl(m[0]); }
+  }
+
+  function enqueueCrawl(href) {
     try {
-      var c = document.createElement('canvas');
-      var gl = c.getContext('webgl') || c.getContext('experimental-webgl');
-      if (gl) {
-        var dbg = gl.getExtension('WEBGL_debug_renderer_info');
-        fp.webgl = {
-          vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
-          renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
-        };
+      var u = new URL(href, location.href);
+      if (u.origin !== location.origin) return;
+      if (u.pathname.match(/\.(css|js|mjs|map|png|jpe?g|gif|svg|webp|woff2?|ttf|ico)(\?|$)/i)) return;
+      var key = u.href.split('#')[0];
+      if (crawled[key] || crawlQueue.indexOf(key) !== -1) return;
+      if (Object.keys(crawled).length + crawlQueue.length >= CFG.maxCrawl) return;
+      crawlQueue.push(key);
+    } catch (_) {}
+  }
+
+  function discoverFromDom() {
+    var nodes = document.querySelectorAll('a[href], form[action], link[href], script[src]');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var href = el.getAttribute('href') || el.getAttribute('action') || el.getAttribute('src');
+      if (href) enqueueCrawl(href);
+    }
+  }
+
+  async function runCrawl() {
+    if (crawling) return;
+    crawling = true;
+    setStatus('crawl\u2026 queue ' + crawlQueue.length);
+    while (crawlQueue.length) {
+      var url = crawlQueue.shift();
+      if (crawled[url]) continue;
+      crawled[url] = 1;
+      try {
+        var t0 = now();
+        var res = await NativeFetch(url, {
+          credentials: 'include',
+          headers: { Accept: 'application/json, text/html, */*' }
+        });
+        var text = await res.text();
+        var rh = {};
+        try { res.headers.forEach(function (v, k) { rh[k] = v; }); } catch (_) {}
+        record({ type: 'crawl', method: 'GET', url: url, status: res.status, resHeaders: rh, resBody: clip(text, CFG.maxBody), ms: now() - t0 });
+      } catch (e) {
+        record({ type: 'crawl', method: 'GET', url: url, status: 0, resBody: String(e && e.message ? e.message : e), ms: 0 });
       }
-    } catch (_) {}
-    return fp;
-  }
-
-  async function collectFingerprintBundle() {
-    var out = { local: collectLocalFingerprint(), visitorId: null, fpjs: null };
-    try {
-      var agent = await loadFingerprintJS();
-      if (agent) {
-        var result = await agent.get();
-        out.visitorId = result.visitorId || null;
-        out.fpjs = { visitorId: result.visitorId, confidence: result.confidence || null, components: result.components ? Object.keys(result.components) : [] };
-      }
-    } catch (_) {}
-    return out;
-  }
-
-  function pulseOnce() {
-    try {
-      document.dispatchEvent(new Event('mousemove'));
-      if (document.hidden === false) window.dispatchEvent(new Event('scroll'));
-    } catch (_) {}
-    pushEntry({
-      type: 'heartbeat',
-      method: 'PULSE',
-      url: location.href,
-      status: 0,
-      resBody: JSON.stringify({ t: new Date().toISOString(), hidden: document.hidden, hasFocus: document.hasFocus ? document.hasFocus() : null, vis: document.visibilityState })
-    });
-  }
-
-  function startHeartbeat() {
-    setInterval(function () { if (!document.hidden) pulseOnce(); }, CFG.heartbeatMs);
-    document.addEventListener('visibilitychange', function () { if (!document.hidden) pulseOnce(); });
-  }
-
-  async function snapshotPage() {
-    var html = '';
-    try { html = document.documentElement ? document.documentElement.outerHTML : ''; } catch (_) {}
-    var storage = { local: {}, session: {} };
-    try {
-      for (var i = 0; i < localStorage.length; i++) {
-        var k = localStorage.key(i);
-        storage.local[k] = clip(localStorage.getItem(k), 4000);
-      }
-    } catch (_) {}
-    try {
-      for (var j = 0; j < sessionStorage.length; j++) {
-        var k2 = sessionStorage.key(j);
-        storage.session[k2] = clip(sessionStorage.getItem(k2), 4000);
-      }
-    } catch (_) {}
-    return {
-      url: location.href,
-      title: document.title,
-      referrer: document.referrer,
-      cookie: document.cookie || '',
-      html: clip(html, 400000),
-      storage: storage,
-      fingerprint: await collectFingerprintBundle(),
-      capturedAt: new Date().toISOString()
-    };
+      await new Promise(function (r) { setTimeout(r, CFG.crawlDelayMs); });
+    }
+    crawling = false;
+    setStatus('crawl done \u00b7 ' + Object.keys(byUrl).length + ' urls');
   }
 
   window.fetch = function () {
@@ -166,13 +158,6 @@
     var init = args[1] || {};
     var url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
     var method = (init.method || (input && input.method) || 'GET').toUpperCase();
-    var reqHeaders = {};
-    try {
-      if (init.headers) {
-        if (init.headers.forEach) init.headers.forEach(function (v, k) { reqHeaders[k] = v; });
-        else if (typeof init.headers === 'object') Object.keys(init.headers).forEach(function (k) { reqHeaders[k] = init.headers[k]; });
-      }
-    } catch (_) {}
     var reqBody = null;
     try { if (typeof init.body === 'string') reqBody = clip(init.body, CFG.maxBody); } catch (_) {}
     var t0 = now();
@@ -181,39 +166,33 @@
       clone.text().then(function (text) {
         var rh = {};
         try { res.headers.forEach(function (v, k) { rh[k] = v; }); } catch (_) {}
-        pushEntry({ type: 'fetch', method: method, url: url, status: res.status, reqHeaders: reqHeaders, reqBody: reqBody, resHeaders: rh, resBody: clip(text, CFG.maxBody), ms: now() - t0 });
+        record({ type: 'fetch', method: method, url: url, status: res.status, reqBody: reqBody, resHeaders: rh, resBody: clip(text, CFG.maxBody), ms: now() - t0 });
       }).catch(function () {
-        pushEntry({ type: 'fetch', method: method, url: url, status: res.status, reqHeaders: reqHeaders, reqBody: reqBody, resBody: null, ms: now() - t0 });
+        record({ type: 'fetch', method: method, url: url, status: res.status, reqBody: reqBody, ms: now() - t0 });
       });
       return res;
     }, function (err) {
-      pushEntry({ type: 'fetch', method: method, url: url, status: 0, error: String(err && err.message ? err.message : err), reqHeaders: reqHeaders, reqBody: reqBody, ms: now() - t0 });
+      record({ type: 'fetch', method: method, url: url, status: 0, reqBody: reqBody, resBody: String(err && err.message ? err.message : err), ms: now() - t0 });
       throw err;
     });
   };
 
   window.XMLHttpRequest = function () {
     var xhr = new NativeXHR();
-    var meta = { method: 'GET', url: '', reqHeaders: {}, reqBody: null, t0: 0 };
+    var meta = { method: 'GET', url: '', reqBody: null, t0: 0 };
     var open = xhr.open;
     xhr.open = function (method, url) {
       meta.method = String(method || 'GET').toUpperCase();
       meta.url = String(url || '');
       return open.apply(xhr, arguments);
     };
-    var setRequestHeader = xhr.setRequestHeader;
-    xhr.setRequestHeader = function (k, v) {
-      meta.reqHeaders[k] = v;
-      return setRequestHeader.apply(xhr, arguments);
-    };
     var send = xhr.send;
     xhr.send = function (body) {
       meta.t0 = now();
       if (typeof body === 'string') meta.reqBody = clip(body, CFG.maxBody);
       xhr.addEventListener('loadend', function () {
-        pushEntry({
-          type: 'xhr', method: meta.method, url: meta.url, status: xhr.status,
-          reqHeaders: meta.reqHeaders, reqBody: meta.reqBody,
+        record({
+          type: 'xhr', method: meta.method, url: meta.url, status: xhr.status, reqBody: meta.reqBody,
           resHeaders: (function () { try { return xhr.getAllResponseHeaders(); } catch (_) { return ''; } })(),
           resBody: clip(xhr.responseText, CFG.maxBody), ms: now() - meta.t0
         });
@@ -224,86 +203,105 @@
   };
   window.XMLHttpRequest.prototype = NativeXHR.prototype;
 
-  if (CFG.captureWs) {
-    window.WebSocket = function () {
-      var args = Array.prototype.slice.call(arguments);
-      var url = String(args[0] || '');
-      var socket = new (Function.prototype.bind.apply(NativeWS, [null].concat(args)))();
-      pushEntry({ type: 'ws-open', url: url, status: 0 });
-      socket.addEventListener('message', function (ev) {
-        var data = ev && ev.data;
-        if (typeof data !== 'string') {
-          try { data = '[binary ' + (data && data.byteLength) + 'b]'; } catch (_) { data = '[non-string]'; }
-        }
-        pushEntry({ type: 'ws-message', url: url, status: 0, resBody: clip(data, CFG.maxBody) });
-      });
-      socket.addEventListener('close', function () { pushEntry({ type: 'ws-close', url: url, status: 0 }); });
-      var nativeSend = socket.send.bind(socket);
-      socket.send = function (data) {
-        pushEntry({ type: 'ws-send', url: url, status: 0, reqBody: clip(typeof data === 'string' ? data : '[binary]', CFG.maxBody) });
-        return nativeSend(data);
-      };
-      return socket;
-    };
-    window.WebSocket.prototype = NativeWS.prototype;
-    window.WebSocket.CONNECTING = NativeWS.CONNECTING;
-    window.WebSocket.OPEN = NativeWS.OPEN;
-    window.WebSocket.CLOSING = NativeWS.CLOSING;
-    window.WebSocket.CLOSED = NativeWS.CLOSED;
-  }
+  window.WebSocket = function () {
+    var args = Array.prototype.slice.call(arguments);
+    var url = String(args[0] || '');
+    var socket = new (Function.prototype.bind.apply(NativeWS, [null].concat(args)))();
+    record({ type: 'ws-open', method: 'WS', url: url, status: 0 });
+    socket.addEventListener('message', function (ev) {
+      var data = typeof ev.data === 'string' ? ev.data : '[binary]';
+      record({ type: 'ws-message', method: 'WS', url: url, status: 0, resBody: clip(data, CFG.maxBody) });
+    });
+    return socket;
+  };
+  window.WebSocket.prototype = NativeWS.prototype;
+  window.WebSocket.CONNECTING = NativeWS.CONNECTING;
+  window.WebSocket.OPEN = NativeWS.OPEN;
+  window.WebSocket.CLOSING = NativeWS.CLOSING;
+  window.WebSocket.CLOSED = NativeWS.CLOSED;
 
-  async function buildPayload() {
-    return { v: 2, page: await snapshotPage(), entries: entries.slice(), count: entries.length };
+  function buildPayload() {
+    var urls = {};
+    Object.keys(byUrl).forEach(function (k) {
+      var s = byUrl[k];
+      urls[s.url] = {
+        method: s.method,
+        hits: s.hits,
+        status: s.lastStatus,
+        statuses: s.statuses.slice(),
+        requestBody: s.lastReqBody,
+        responseHeaders: s.lastHeaders,
+        responseBody: s.lastBody,
+        samples: s.samples
+      };
+    });
+    return {
+      v: 3,
+      page: { url: location.href, title: document.title, cookie: document.cookie || '', capturedAt: new Date().toISOString() },
+      byUrl: urls,
+      count: Object.keys(urls).length
+    };
   }
 
   function downloadJson() {
-    buildPayload().then(function (payload) {
-      var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      var a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'session-dump-' + (location.hostname || 'page') + '-' + Date.now() + '.json';
-      a.click();
-      setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
-      setStatus('downloaded');
-    });
+    var payload = buildPayload();
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'session-dump-' + (location.hostname || 'page') + '-' + Date.now() + '.json';
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+    setStatus('downloaded \u00b7 ' + payload.count + ' urls');
   }
 
-  function ship(clearAfter) {
+  async function ship() {
     if (shipping) return;
     shipping = true;
-    setStatus('shipping \u2192 ' + CFG.api);
-    buildPayload()
-      .then(function (payload) {
-        return NativeFetch(CFG.api, {
+    setStatus('health check\u2026');
+    try {
+      var h = await NativeFetch(API_BASE + '/health', { method: 'GET' });
+      var hj = await h.json();
+      if (!hj || !hj.ok) { setStatus('ship failed: worker health bad'); shipping = false; return; }
+      if (hj.service && hj.service.indexOf('dumper') === -1) {
+        setStatus('ship failed: worker is ' + hj.service + ' not dumper');
+        shipping = false;
+        return;
+      }
+    } catch (e) {
+      setStatus('ship failed: health ' + (e && e.message ? e.message : e));
+      shipping = false;
+      return;
+    }
+    var payload = buildPayload();
+    setStatus('shipping ' + payload.count + ' urls\u2026');
+    var endpoints = [API_BASE + '/api/session', API_BASE + '/session'];
+    var lastErr = 'unknown';
+    for (var i = 0; i < endpoints.length; i++) {
+      try {
+        var r = await NativeFetch(endpoints[i], {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        }).then(function (r) {
-          return r.text().then(function (t) {
-            var j = null;
-            try { j = JSON.parse(t); } catch (_) {}
-            return { ok: r.ok, status: r.status, j: j, raw: t.slice(0, 200) };
-          });
         });
-      })
-      .then(function (x) {
-        shipping = false;
-        if (x.ok && x.j && x.j.ok) {
-          setStatus('shipped ' + (x.j.count != null ? x.j.count : '?') + ' \u00b7 id ' + (x.j.id || 'ok'));
-          if (clearAfter) { entries = []; updateBadge(); }
-        } else {
-          var err = (x.j && (x.j.error || x.j.path)) || x.raw || ('http ' + x.status);
-          setStatus('ship failed: ' + err);
+        var t = await r.text();
+        var j = null;
+        try { j = JSON.parse(t); } catch (_) {}
+        if (r.ok && j && j.ok) {
+          setStatus('shipped \u00b7 id ' + j.id + ' \u00b7 ' + (j.urls || j.count) + ' urls');
+          shipping = false;
+          return;
         }
-      })
-      .catch(function (e) {
-        shipping = false;
-        setStatus('ship error: ' + (e && e.message ? e.message : e));
-      });
+        lastErr = (j && (j.error + (j.path ? ' path=' + j.path : ''))) || ('http ' + r.status);
+      } catch (e) {
+        lastErr = e && e.message ? e.message : String(e);
+      }
+    }
+    setStatus('ship failed: ' + lastErr);
+    shipping = false;
   }
 
   var badgeEl, statusEl;
-  function updateBadge() { if (badgeEl) badgeEl.textContent = String(entries.length); }
+  function updateBadge() { if (badgeEl) badgeEl.textContent = String(Object.keys(byUrl).length); }
   function setStatus(msg) { if (statusEl) statusEl.textContent = msg || ''; }
 
   function paint() {
@@ -312,12 +310,12 @@
     var style = document.createElement('style');
     style.textContent =
       '#oll-sd{position:fixed;right:12px;bottom:12px;z-index:2147483646;font:12px/1.4 -apple-system,system-ui,sans-serif;color:#e8e8e8}' +
-      '#oll-sd .card{background:#0c0c0c;border:1px solid #2a2a2a;border-radius:12px;padding:10px 12px;min-width:220px;box-shadow:0 8px 30px rgba(0,0,0,.45)}' +
+      '#oll-sd .card{background:#0c0c0c;border:1px solid #2a2a2a;border-radius:12px;padding:10px 12px;min-width:240px;box-shadow:0 8px 30px rgba(0,0,0,.45)}' +
       '#oll-sd .row{display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap}' +
       '#oll-sd button{background:#1a1a1a;border:1px solid #333;color:#ddd;border-radius:8px;padding:6px 10px;font-size:11px;cursor:pointer}' +
       '#oll-sd button:hover{border-color:#666}' +
       '#oll-sd .badge{background:#38bdf8;color:#000;font-weight:700;border-radius:999px;padding:2px 8px;font-size:11px}' +
-      '#oll-sd .muted{color:#888;font-size:10px;margin-top:6px;word-break:break-all;max-width:280px}' +
+      '#oll-sd .muted{color:#888;font-size:10px;margin-top:6px;word-break:break-all;max-width:300px}' +
       '#oll-sd .title{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:#777}';
     document.documentElement.appendChild(style);
     var panel = document.createElement('div');
@@ -326,29 +324,31 @@
       '<div class="card">' +
       '<div class="title">oll.fx \u00b7 session dump</div>' +
       '<div class="row"><span class="badge" id="oll-sd-n">0</span>' +
+      '<button type="button" id="oll-sd-crawl">auto crawl</button>' +
       '<button type="button" id="oll-sd-dl">download</button>' +
       '<button type="button" id="oll-sd-ship">ship</button>' +
-      '<button type="button" id="oll-sd-pulse">pulse</button>' +
       '<button type="button" id="oll-sd-clr">clear</button></div>' +
-      '<div class="muted" id="oll-sd-st">hooks live \u00b7 fpjs loading\u2026</div></div>';
+      '<div class="muted" id="oll-sd-st">hooks live \u00b7 grouped by url</div></div>';
     document.body.appendChild(panel);
     badgeEl = document.getElementById('oll-sd-n');
     statusEl = document.getElementById('oll-sd-st');
+    document.getElementById('oll-sd-crawl').onclick = function () { discoverFromDom(); runCrawl(); };
     document.getElementById('oll-sd-dl').onclick = downloadJson;
-    document.getElementById('oll-sd-ship').onclick = function () { ship(false); };
-    document.getElementById('oll-sd-pulse').onclick = function () { pulseOnce(); setStatus('pulse @ ' + new Date().toLocaleTimeString()); };
-    document.getElementById('oll-sd-clr').onclick = function () { entries = []; updateBadge(); setStatus('cleared'); };
+    document.getElementById('oll-sd-ship').onclick = function () { ship(); };
+    document.getElementById('oll-sd-clr').onclick = function () {
+      byUrl = Object.create(null); crawlQueue = []; crawled = Object.create(null);
+      updateBadge(); setStatus('cleared');
+    };
     updateBadge();
-    loadFingerprintJS().then(function (agent) {
-      setStatus(agent ? 'hooks live \u00b7 fpjs ok \u00b7 ship \u2192 worker' : 'hooks live \u00b7 fpjs offline \u00b7 local fp only');
-    });
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () { paint(); startHeartbeat(); });
-  } else {
+  function boot() {
     paint();
-    startHeartbeat();
+    discoverFromDom();
+    setTimeout(function () { discoverFromDom(); runCrawl(); }, 1500);
   }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
   setTimeout(paint, 800);
 })();
