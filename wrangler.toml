@@ -1,0 +1,11 @@
+name = "corvbo-bypass"
+main = "worker/src/index.ts"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Optional secrets (dashboard or: npx wrangler secret put NAME):
+#   API_KEY
+#   BROWSER_RESOLVER_URL
+
+[vars]
+CORS_ORIGINS = "*"

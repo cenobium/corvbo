@@ -5,24 +5,43 @@ No third-party bypass backends. Client stays on the page; only our endpoint is c
 
 ```
 corvbo/
-  userscript/lootlabs-unsafe.user.js   # Tampermonkey / Violentmonkey
-  worker/                              # CF Workers (wrangler)
+  wrangler.toml                        # root — CF deploy from repo root
+  package.json
+  userscript/lootlabs-unsafe.user.js
+  worker/src/index.ts
   docs/CONTRACT.md
 ```
 
 ## Quick
 
-1. Deploy worker  
-   ```bash
-   cd worker && npm i && npx wrangler deploy
-   npx wrangler secret put API_KEY          # optional
-   npx wrangler secret put BROWSER_RESOLVER_URL  # optional headed pool
-   ```
-2. Install userscript, set API host once:
-   ```js
-   GM_setValue('oll_api', 'https://<name>.workers.dev/api/bypass')
-   ```
-3. Open a LootLabs `/s?` link. Client path runs first; Worker only on miss.
+### Cloudflare (Workers — not Pages)
+
+Connect the repo as a **Worker** (Workers & Pages → Create → **Worker** → Connect Git), **not** a static Pages site.
+
+| Setting | Value |
+|---|---|
+| Root directory | `/` (repo root) |
+| Build command | empty or `npm i` |
+| Deploy command | `npx wrangler deploy` |
+
+Root `wrangler.toml` points at `worker/src/index.ts`. That fixes the “Could not detect a directory containing static files” error (that message means wrangler ran without a worker entry).
+
+Local:
+```bash
+npm i
+npx wrangler deploy
+npx wrangler secret put API_KEY                 # optional
+npx wrangler secret put BROWSER_RESOLVER_URL    # optional headed pool
+```
+
+### Userscript
+
+Install `userscript/lootlabs-unsafe.user.js`, then once:
+```js
+GM_setValue('oll_api', 'https://<name>.workers.dev/api/bypass')
+```
+
+Open a LootLabs `/s?` link. Client path runs first; Worker only on miss.
 
 ## Luarmor
 
